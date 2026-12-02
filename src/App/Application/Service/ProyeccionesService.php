@@ -87,7 +87,11 @@ class ProyeccionesService
     }
 
     /**
-     * Calcula la proyección de demanda usando el modelo de suavizado exponencial Holt-Winters con amortiguación.
+     * Calcula la proyección de demanda usando el algoritmo propio adaptado DHMR
+     * (Damped Holt Mean-Reverting): filtrado recursivo Holt lineal (alpha=0.4, beta=0.2)
+     * seguido de proyección multi-horizonte con amortiguamiento geométrico de tendencia (phi=0.5),
+     * reversión a la media histórica (gamma=0.15) y acotamiento superior de seguridad industrial.
+     * Excluye componente estacional dado que las series históricas de planta son cortas (N < 24).
      */
     private function generarPronosticoDemanda(array $consumosValidos, int $numMeses): array
     {
@@ -419,10 +423,62 @@ class ProyeccionesService
     }
 
     /**
-     * Chatbot logístico con soporte para Groq Cloud API y respuesta local inteligente basada en los datos reales.
+     * Sanitiza el texto ingresado por el usuario antes de enviarlo a la API externa,
+     * eliminando PII (correos, cédulas/documentos largos, teléfonos), etiquetas HTML y caracteres de control.
+     */
+    public function sanitizarPrompt(string $prompt): string
+    {
+        $limpio = strip_tags($prompt);
+        $limpio = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $limpio) ?? $limpio;
+        // Anonimizar correos electrónicos
+        $limpio = preg_replace('/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/', '[CORREO_OMITIDO]', $limpio) ?? $limpio;
+        // Anonimizar secuencias numéricas largas (cédulas, teléfonos, NIT >= 6 dígitos)
+        $limpio = preg_replace('/\b\d{6,15}\b/', '[ID_OMITIDO]', $limpio) ?? $limpio;
+        $limpio = trim(preg_replace('/\s+/', ' ', $limpio) ?? $limpio);
+        return mb_substr($limpio, 0, 500, 'UTF-8');
+    }
+
+    /**
+     * Construye el contexto anonimizado de solo métricas físicas/logísticas para Groq Cloud API.
+     * Excluye explícitamente precios unitarios confidenciales, costos financieros y datos personales (PII).
+     */
+    public function construirContextoAnonimizado(string $quimico, string $celula, array $k, string $umb): string
+    {
+        return "PRODUCTO: {$quimico} | CÉLULA: {$celula} | STOCK DISPONIBLE: " . number_format((float)$k['stock_act'], 2) . " {$umb} (Mínimo: {$k['stock_min']}, Máximo: {$k['stock_max']})\n"
+            . "ALERTA COMPRA: {$k['momento_reorden']} | CANTIDAD SUGERIDA A PEDIR: " . number_format((float)$k['sug_pedir'], 2) . " {$umb}\n"
+            . "TIEMPO DE ENTREGA: {$k['lt_min']} a {$k['lt_max']} días hábiles\n"
+            . "PROMEDIO CONSUMO: " . number_format((float)$k['c_prom'], 2) . " {$umb} | PROYECCIÓN PRÓXIMO MES: " . number_format((float)$k['c_pred'], 2) . " {$umb} ({$k['var']}%)\n";
+    }
+
+    /**
+     * Valida y depura la respuesta generada por el LLM externo antes de entregarla a la interfaz.
+     */
+    public function validarRespuestaIA(string $texto): string
+    {
+        $limpio = preg_replace('/<think>.*?<\/think>/is', '', $texto) ?? $texto;
+        $limpio = strip_tags($limpio);
+        $limpio = trim($limpio);
+        if (mb_strlen($limpio, 'UTF-8') > 2000) {
+            $limpio = mb_substr($limpio, 0, 2000, 'UTF-8') . '...';
+        }
+        return $limpio;
+    }
+
+    /**
+     * Chatbot logístico de solo consulta (read-only) con soporte para Groq Cloud API
+     * (con sanitización de PII, exclusión de información financiera y guardrails determinísticos)
+     * y motor de respuesta local seguro.
      */
     public function chat(string $prompt, string $quimico, string $celula = 'Todas', array $historial = []): array
     {
+        $promptSanitizado = $this->sanitizarPrompt($prompt);
+        if ($promptSanitizado === '') {
+            return [
+                'success' => false,
+                'message' => 'Debe ingresar una consulta válida.'
+            ];
+        }
+
         $proy = $this->getProyeccion($quimico, $celula, false);
 
         if (!empty($proy['sin_datos']) || empty($proy['kpis'])) {
@@ -434,38 +490,61 @@ class ProyeccionesService
 
         $k = $proy['kpis'];
         $umb = $proy['umb'];
+        $pLower = mb_strtolower($promptSanitizado, 'UTF-8');
 
-        // Intentar llamada directa a API de Groq si hay API Key configurada
+        // Guardrail financiero: las consultas sobre precios/costos se resuelven 100% localmente sin salir a la API externa
+        if (preg_match('/(precio|costo|vale|valor|presupuesto|dinero|cop)/i', $pLower)) {
+            $resp = "El precio unitario actual registrado de **{$quimico}** es de **$" . number_format($k['precio'], 0) . " COP** por {$umb}. "
+                  . "(Consulta resuelta localmente por política de confidencialidad financiera).";
+            return ['success' => true, 'respuesta' => $resp, 'origen' => 'local_seguro'];
+        }
+
+        // Guardrail operacional: bloquear intentos de mutación directa del inventario desde el chat
+        if (preg_match('/(modificar|actualizar|cambiar|eliminar|borrar|descontar|agregar stock|aprobar solicitud|crear pedido)/i', $pLower)) {
+            $resp = "El asistente opera exclusivamente en modo de consulta y apoyo analítico (solo lectura). "
+                  . "Cualquier modificación de inventario, ingreso o aprobación de despacho debe ejecutarse a través de los módulos transaccionales por un usuario autorizado.";
+            return ['success' => true, 'respuesta' => $resp, 'origen' => 'guardrail_readonly'];
+        }
+
+        // Intentar llamada directa a API de Groq si hay API Key configurada en variables de entorno
         $apiKey = getenv('GROQ_API_KEY') ?: ($_ENV['GROQ_API_KEY'] ?? null);
         if ($apiKey) {
-            $contexto = "PRODUCTO: {$quimico} | CÉLULA: {$celula} | STOCK DISPONIBLE: " . number_format($k['stock_act'], 2) . " {$umb} (Mínimo: {$k['stock_min']}, Máximo: {$k['stock_max']})\n"
-                      . "ALERTA COMPRA: {$k['momento_reorden']} | CANTIDAD SUGERIDA A PEDIR: " . number_format($k['sug_pedir'], 2) . " {$umb}\n"
-                      . "TIEMPO DE ENTREGA: {$k['lt_min']} a {$k['lt_max']} días hábiles\n"
-                      . "PRECIO: $" . number_format($k['precio'], 0) . " COP por {$umb}\n"
-                      . "PROMEDIO CONSUMO: " . number_format($k['c_prom'], 2) . " {$umb} | PROYECCIÓN PRÓXIMO MES: " . number_format($k['c_pred'], 2) . " {$umb} ({$k['var']}%)\n";
+            $contexto = $this->construirContextoAnonimizado($quimico, $celula, $k, $umb);
 
             $messages = [
                 [
                     'role' => 'system',
-                    'content' => "Eres el asistente logístico experto en inventario de la empresa HWI. REGLA OBLIGATORIA: Responde SIEMPRE Y ÚNICAMENTE en ESPAÑOL. Responde de forma concisa, clara y basada en este contexto:\n" . $contexto
+                    'content' => "Eres el asistente logístico de apoyo analítico de HWI. "
+                        . "REGLAS OBLIGATORIAS: "
+                        . "1) Responde SIEMPRE en ESPAÑOL, de forma concisa y basada EXCLUSIVAMENTE en el contexto suministrado. "
+                        . "2) Operas únicamente en modo consulta (solo lectura): nunca confirmes ni simules cambios sobre el inventario ni órdenes de compra ejecutadas. "
+                        . "3) Si un dato no figura en el contexto (como precios unitarios o datos personales), indica que no está disponible y no inventes cifras.\n\n"
+                        . $contexto
                 ]
             ];
 
-            foreach ($historial as $h) {
+            // Limitar ventana de historial a los últimos 6 mensajes sanitizados
+            $historialReciente = array_slice($historial, -6);
+            foreach ($historialReciente as $h) {
                 if (!empty($h['role']) && !empty($h['content'])) {
-                    $messages[] = [
-                        'role' => $h['role'] === 'user' ? 'user' : 'assistant',
-                        'content' => (string)$h['content']
-                    ];
+                    $contenidoH = $this->sanitizarPrompt((string)$h['content']);
+                    if ($contenidoH !== '') {
+                        $messages[] = [
+                            'role' => $h['role'] === 'user' ? 'user' : 'assistant',
+                            'content' => $contenidoH
+                        ];
+                    }
                 }
             }
 
-            $messages[] = ['role' => 'user', 'content' => $prompt];
+            $messages[] = ['role' => 'user', 'content' => $promptSanitizado];
 
             $ch = curl_init('https://api.groq.com/openai/v1/chat/completions');
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_POST => true,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_HTTPHEADER => [
                     'Content-Type: application/json',
                     'Authorization: Bearer ' . $apiKey
@@ -473,8 +552,8 @@ class ProyeccionesService
                 CURLOPT_POSTFIELDS => json_encode([
                     'model' => 'llama-3.3-70b-versatile',
                     'messages' => $messages,
-                    'temperature' => 0.3,
-                    'max_tokens' => 500
+                    'temperature' => 0.2,
+                    'max_tokens' => 450
                 ]),
                 CURLOPT_TIMEOUT => 4
             ]);
@@ -486,21 +565,20 @@ class ProyeccionesService
             if ($httpCode === 200 && $rawRes) {
                 $decoded = json_decode($rawRes, true);
                 $content = $decoded['choices'][0]['message']['content'] ?? null;
-                if ($content) {
-                    return ['success' => true, 'respuesta' => trim($content)];
+                if (is_string($content)) {
+                    $validada = $this->validarRespuestaIA($content);
+                    if ($validada !== '') {
+                        return ['success' => true, 'respuesta' => $validada, 'origen' => 'groq_anonimizado'];
+                    }
                 }
             }
         }
 
-        // Fallback inteligente local basado en los KPIs calculados
-        $pLower = mb_strtolower($prompt, 'UTF-8');
-
+        // Fallback determinístico local basado en los KPIs calculados
         if (preg_match('/(stock|cuanto hay|cuánto hay|disponible|cantidad)/i', $pLower)) {
             $resp = "Para **{$quimico}**, actualmente contamos con **" . number_format($k['stock_act'], 1) . " {$umb}** disponibles en inventario (Tope mínimo: " . number_format($k['stock_min'], 0) . " {$umb}, Máximo: " . number_format($k['stock_max'], 0) . " {$umb}).";
         } elseif (preg_match('/(compra|pedir|reorden|cuanto pido|cuánto pido|alerta)/i', $pLower)) {
             $resp = "El estado logístico indica: **{$k['momento_reorden']}**. La cantidad sugerida a pedir es de **" . number_format($k['sug_pedir'], 1) . " {$umb}** y el tiempo de entrega del proveedor es de **{$k['lt_min']} a {$k['lt_max']} días hábiles**.";
-        } elseif (preg_match('/(precio|costo|vale|valor)/i', $pLower)) {
-            $resp = "El precio unitario actual registrado de **{$quimico}** es de **$" . number_format($k['precio'], 0) . " COP** por {$umb}.";
         } elseif (preg_match('/(proyeccion|proyección|proximo mes|próximo mes|consumo|pronostico|pronóstico)/i', $pLower)) {
             $sign = $k['var'] > 0 ? '+' : '';
             $resp = "El consumo promedio histórico es de **" . number_format($k['c_prom'], 1) . " {$umb}** y la proyección calculada para el próximo mes es de **" . number_format($k['c_pred'], 1) . " {$umb}** ({$sign}{$k['var']}% vs promedio).";
@@ -510,9 +588,9 @@ class ProyeccionesService
                   . "• **Consumo Estimado Próx. Mes:** " . number_format($k['c_pred'], 1) . " {$umb}\n"
                   . "• **Estado de Reorden:** {$k['momento_reorden']}\n"
                   . "• **Tiempo de Entrega:** {$k['lt_min']} a {$k['lt_max']} días hábiles\n\n"
-                  . "¿Deseas conocer más detalles sobre compras, proyecciones o precios?";
+                  . "¿Deseas conocer más detalles sobre compras, proyecciones o stock?";
         }
 
-        return ['success' => true, 'respuesta' => $resp];
+        return ['success' => true, 'respuesta' => $resp, 'origen' => 'fallback_local'];
     }
 }

@@ -1,2 +1,8 @@
 sessions/*
 !sessions/.gitkeep
+__pycache__/
+*.pyc
+*.pyo
+scratch/
+.pytest_cache/
+~$*.docx
